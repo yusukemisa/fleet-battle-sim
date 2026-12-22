@@ -1,5 +1,5 @@
 import { draw, fitCamera, type Camera, type OrderDraft } from './draw.ts'
-import { setTacticVariant, tacticVariants, variantKeepsBrain } from './operation.ts'
+import { setTacticVariant, tacticVariants, variantFormsLine, variantKeepsBrain } from './operation.ts'
 import { coverTint, setCoverTint } from './threat.ts'
 import { battleSearch, parseBattleQuery } from './query.ts'
 import { dispatch, createSim } from './sim.ts'
@@ -201,7 +201,7 @@ function readQuery(): void {
     hud.seed.value = String(query.seed)
     if (sim.phase.kind === 'setup') sim.rng = query.seed
   }
-  if ((chosen[0] === 'dress' || chosen[1] === 'dress') && sim.phase.kind === 'setup') apply({ type: 'reset' })
+  if ((variantFormsLine(chosen[0]) || variantFormsLine(chosen[1])) && sim.phase.kind === 'setup') apply({ type: 'reset' })
   if (query.speed) apply({ type: 'set-speed', speed: query.speed })
   setCoverTint(new URLSearchParams(window.location.search).get('cover') === '1')
   syncHud(root, hud, sim)

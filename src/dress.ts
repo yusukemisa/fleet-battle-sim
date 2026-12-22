@@ -18,8 +18,16 @@ const CRUISE = 18
 const CLOSE = 16
 const BACK = 10
 
+export type LineKind = 'dress' | 'field' | 'spindle'
+
+export function lineKind(side: SideId): LineKind | null {
+  const variant = tacticVariants()[side]
+  if (variant === 'dress' || variant === 'field' || variant === 'spindle') return variant
+  return null
+}
+
 export function dressing(side: SideId): boolean {
-  return tacticVariants()[side] === 'dress'
+  return lineKind(side) === 'dress'
 }
 
 /** Columns, ranks, and spacing for `count` living ships. */
@@ -48,7 +56,8 @@ export function dressStation(state: SimState, index: number): { file: number; ra
 /** World point the dress fleet is pouring fire into, or null for every other tactic. */
 export function dressAim(state: SimState, index: number): { x: number; y: number; r2: number } | null {
   const side: SideId = state.ships.side[index] === 1 ? 1 : 0
-  if (!dressing(side)) return null
+  const kind = lineKind(side)
+  if (kind !== 'dress' && kind !== 'spindle') return null
   const book = books.get(state)
   if (!book) return null
   const division = state.divisions[state.ships.division[index] ?? -1]
@@ -70,6 +79,9 @@ interface Book {
   aimR: Float64Array
   aimBin: Int16Array
   aimed: Uint8Array
+  faceX: Float32Array
+  faceY: Float32Array
+  cap: [number, number]
 }
 
 interface Plan {
@@ -92,6 +104,8 @@ interface Plan {
   aimR: number
   aimed: boolean
   bin: number
+  kind?: LineKind
+  preassigned?: boolean
 }
 
 const books = new WeakMap<SimState, Book>()
@@ -116,6 +130,9 @@ function bind(state: SimState): Book {
       aimR: new Float64Array(fleets),
       aimBin: new Int16Array(fleets).fill(-1),
       aimed: new Uint8Array(fleets),
+      faceX: new Float32Array(n),
+      faceY: new Float32Array(n),
+      cap: [-1, -1],
     }
     books.set(state, book)
   }
@@ -411,6 +428,7 @@ function columns(cols: number): number[][] {
 }
 
 function seat(state: SimState, book: Book, plan: Plan): void {
+  if (plan.preassigned) return
   const { ships } = state
   const indexes = plan.ships
   const cols = plan.cols
@@ -539,10 +557,15 @@ function commit(state: SimState, book: Book, plan: Plan, snap: boolean): void {
       ships.vx[i] = 0
       ships.vy[i] = 0
       ships.yaw[i] = 0
-      const heading = Math.atan2(plan.fy, plan.fx)
+      const ffx = book.faceX[i] ?? 0
+      const ffy = book.faceY[i] ?? 0
+      const faced = ffx * ffx + ffy * ffy > 0.25
+      const hx = faced ? ffx : plan.fx
+      const hy = faced ? ffy : plan.fy
+      const heading = Math.atan2(hy, hx)
       ships.heading[i] = heading
-      ships.headingCos[i] = plan.fx
-      ships.headingSin[i] = plan.fy
+      ships.headingCos[i] = hx
+      ships.headingSin[i] = hy
       ships.headingStamp[i] = heading
       ships.headingKnown[i] = 1
     }
@@ -566,8 +589,269 @@ function commit(state: SimState, book: Book, plan: Plan, snap: boolean): void {
   book.aimed[index] = plan.aimed ? 1 : 0
 }
 
+function sideShips(state: SimState, side: SideId): number[] {
+  const ships = state.ships
+  const out: number[] = []
+  for (let i = 0; i < ships.count; i++) {
+    if (ships.alive[i] !== 1 || ships.falling[i] === 1 || ships.side[i] !== side) continue
+    out.push(i)
+  }
+  return out
+}
+
+function sideFrame(state: SimState, side: SideId): { x: number; y: number; fx: number; fy: number; width: number; depth: number } | null {
+  const indexes = sideShips(state, side)
+  if (indexes.length === 0) return null
+  const ships = state.ships
+  let x = 0
+  let y = 0
+  let fx = 0
+  let fy = 0
+  for (const fleet of state.fleets) {
+    if (fleet.side !== side || fleet.ships <= 0) continue
+    fx += fleet.facingX
+    fy += fleet.facingY
+  }
+  if (fx * fx + fy * fy < 0.25) {
+    fx = side === 0 ? 1 : -1
+    fy = 0
+  }
+  const len = Math.hypot(fx, fy) || 1
+  fx /= len
+  fy /= len
+  for (const i of indexes) {
+    x += ships.x[i] ?? 0
+    y += ships.y[i] ?? 0
+  }
+  x /= indexes.length
+  y /= indexes.length
+  const rx = fy
+  const ry = -fx
+  let minL = Infinity
+  let maxL = -Infinity
+  let minF = Infinity
+  let maxF = -Infinity
+  for (const i of indexes) {
+    const dx = (ships.x[i] ?? 0) - x
+    const dy = (ships.y[i] ?? 0) - y
+    const lat = dx * rx + dy * ry
+    const fwd = dx * fx + dy * fy
+    if (lat < minL) minL = lat
+    if (lat > maxL) maxL = lat
+    if (fwd < minF) minF = fwd
+    if (fwd > maxF) maxF = fwd
+  }
+  return { x, y, fx, fy, width: maxL - minL, depth: maxF - minF }
+}
+
+function rotate(fx: number, fy: number, angle: number): { x: number; y: number } {
+  const c = Math.cos(angle)
+  const s = Math.sin(angle)
+  return { x: fx * c - fy * s, y: fx * s + fy * c }
+}
+
+function layoutFormedSide(state: SimState, side: SideId, dt: number, snap: boolean): void {
+  const kind = lineKind(side)
+  if (kind !== 'field' && kind !== 'spindle') return
+  const book = bind(state)
+  const indexes = sideShips(state, side)
+  if (indexes.length === 0) return
+  const fleets = state.fleets.filter((fleet) => fleet.side === side && fleet.ships > 0)
+  const own = sideFrame(state, side)
+  if (!own) return
+  const enemySide: SideId = side === 0 ? 1 : 0
+  const enemy = sideFrame(state, enemySide)
+  const pitch = Math.max(PITCH_FLOOR, SLOT_PITCH * Math.min(1.85, Math.max(1, Math.sqrt(indexes.length / 500))))
+  const enemyWidth = enemy?.width ?? 4000
+  const enemyDepth = enemy?.depth ?? 400
+  const spindleThreat = kind === 'field' && enemyDepth > 1600 && enemyDepth > enemyWidth * 0.65
+  let cols = 8
+  let rows = 1
+  let rowCap = 24
+  if (kind === 'spindle') {
+    rows = Math.max(8, Math.round(1100 / pitch) + 1)
+    cols = Math.max(12, Math.ceil(indexes.length / rows))
+    if ((cols - 1) * pitch > 6400) {
+      cols = Math.max(12, Math.round(6400 / pitch))
+      rows = Math.max(8, Math.ceil(indexes.length / cols))
+    }
+  } else {
+    if (book.cap[side] < 0) book.cap[side] = enemyWidth + 1200
+    const overhang = spindleThreat ? 1600 : 1200
+    rowCap = spindleThreat ? 36 : 24
+    const width = spindleThreat ? enemyWidth + overhang : Math.min(enemyWidth + overhang, book.cap[side])
+    cols = Math.max(8, Math.round(Math.max(pitch * 8, width) / pitch))
+    rows = Math.max(1, Math.ceil(indexes.length / cols))
+    if (rows > rowCap) {
+      rows = rowCap
+      cols = Math.max(8, Math.ceil(indexes.length / rows))
+    }
+  }
+  const ex = enemy?.x ?? own.x + own.fx * 1500
+  const ey = enemy?.y ?? own.y
+  let fx = own.fx
+  let fy = own.fy
+  const wantX = ex - own.x
+  const wantY = ey - own.y
+  const wantLen = Math.hypot(wantX, wantY) || 1
+  const wx = wantX / wantLen
+  const wy = wantY / wantLen
+  const absErr = Math.abs(Math.atan2(fx * wy - fy * wx, fx * wx + fy * wy))
+  const halfW = Math.max(200, (cols - 1) * pitch * 0.5)
+  const hot = enemy !== null && wantLen - enemyDepth * 0.5 < GUN_RANGE
+  let rate = 0
+  if (!snap) {
+    if (absErr > 1.15) rate = 1.7
+    else if (!hot) rate = Math.min(0.35, 70 / halfW)
+  }
+  if (rate > 0) {
+    const turned = slew(fx, fy, wx, wy, dt, rate)
+    fx = turned.fx
+    fy = turned.fy
+  }
+  const halfDepth = Math.max(0, rows - 1) * pitch * 0.5
+  const along = (ex - own.x) * fx + (ey - own.y) * fy
+  const nose = along - halfDepth
+  const passed = kind === 'spindle' && along < -Math.max(400, enemyDepth * 0.45)
+  let speed = 0
+  if (!snap && enemy) {
+    if (kind === 'spindle' && !passed) speed = 26
+    else if (absErr > 1.15) speed = 8
+    else if (!hot) speed = CRUISE
+    else if (nose > 700) speed = CLOSE
+    else if (nose < 500) speed = -BACK
+  }
+  let ax = own.x + fx * speed * dt
+  let ay = own.y + fy * speed * dt
+  const ships = state.ships
+  const rx = fy
+  const ry = -fx
+  if (snap) {
+    let oldFront = -Infinity
+    for (const i of indexes) {
+      const front = ((ships.x[i] ?? 0) - own.x) * fx + ((ships.y[i] ?? 0) - own.y) * fy
+      if (front > oldFront) oldFront = front
+    }
+    const excess = halfDepth - oldFront
+    if (excess > 0) {
+      ax -= fx * excess
+      ay -= fy * excess
+    }
+  }
+  let reseat = false
+  for (const i of indexes) {
+    const file = book.file[i] ?? -1
+    if (file < 0 || file >= cols) reseat = true
+  }
+  const byFile: number[][] = []
+  for (let c = 0; c < cols; c++) byFile.push([])
+  const flank = kind === 'spindle' ? 0 : Math.max(2, Math.min(Math.floor(cols / 5), Math.round(700 / pitch)))
+  if (reseat) {
+    const ordered = indexes.slice().sort((a, b) => {
+      const la = ((ships.x[a] ?? 0) - ax) * rx + ((ships.y[a] ?? 0) - ay) * ry
+      const lb = ((ships.x[b] ?? 0) - ax) * rx + ((ships.y[b] ?? 0) - ay) * ry
+      if (la !== lb) return la - lb
+      return a - b
+    })
+    const centerCols = Math.max(1, cols - flank * 2)
+    let flankBudget = Math.min(ordered.length, flank * 8 * 2)
+    if (kind !== 'spindle' && (ordered.length - flankBudget) / centerCols > rowCap) {
+      flankBudget = Math.max(0, ordered.length - centerCols * rowCap)
+    }
+    const leftN = Math.floor(flankBudget / 2)
+    const rightN = flankBudget - leftN
+    const left = ordered.slice(0, leftN)
+    const center = ordered.slice(leftN, Math.max(leftN, ordered.length - rightN))
+    const right = ordered.slice(ordered.length - rightN)
+    const put = (list: number[], file0: number, fileN: number) => {
+      if (list.length === 0 || fileN <= 0) return
+      for (let k = 0; k < list.length; k++) {
+        const ship = list[k]
+        if (ship === undefined) continue
+        const file = file0 + Math.min(fileN - 1, Math.floor((k * fileN) / list.length))
+        book.file[ship] = file
+        book.rank[ship] = -1
+        byFile[file]?.push(ship)
+      }
+    }
+    put(left, 0, flank)
+    put(center, flank, centerCols)
+    put(right, cols - flank, flank)
+  } else {
+    for (const i of indexes) byFile[book.file[i] ?? 0]?.push(i)
+  }
+  const pinch = spindleThreat && along < halfDepth + 200
+  for (let c = 0; c < cols; c++) {
+    const col = byFile[c] ?? []
+    col.sort((a, b) => {
+      const ra = book.rank[a] ?? -1
+      const rb = book.rank[b] ?? -1
+      if (ra >= 0 && rb >= 0 && ra !== rb) return ra - rb
+      const fa = ((ships.x[a] ?? 0) - ax) * fx + ((ships.y[a] ?? 0) - ay) * fy
+      const fb = ((ships.x[b] ?? 0) - ax) * fx + ((ships.y[b] ?? 0) - ay) * fy
+      if (fa !== fb) return fb - fa
+      return a - b
+    })
+    const wing = flank > 0 && (c < flank || c >= cols - flank)
+    const hook = wing ? 280 : 0
+    const yaw = wing ? (c < cols / 2 ? -0.55 : 0.55) : 0
+    const face = rotate(fx, fy, yaw)
+    for (let r = 0; r < col.length; r++) {
+      const ship = col[r]
+      if (ship === undefined) continue
+      book.rank[ship] = r
+      const alongSlot = halfDepth - r * pitch + hook
+      const across = (c - (cols - 1) / 2) * pitch
+      let gx = ax + fx * alongSlot + rx * across
+      let gy = ay + fy * alongSlot + ry * across
+      if (pinch && wing) {
+        gx = gx * 0.4 + ex * 0.6
+        gy = gy * 0.4 + ey * 0.6
+      }
+      book.goalX[ship] = gx
+      book.goalY[ship] = gy
+      const aimed = pinch && wing ? { x: ex - gx, y: ey - gy } : face
+      const aimLen = Math.hypot(aimed.x, aimed.y) || 1
+      book.faceX[ship] = aimed.x / aimLen
+      book.faceY[ship] = aimed.y / aimLen
+    }
+  }
+  for (const fleet of fleets) {
+    const members = indexes.filter((i) => state.divisions[ships.division[i] ?? -1]?.fleet === fleet.index)
+    if (members.length === 0) continue
+    commit(state, book, {
+      fleet,
+      ships: members,
+      originX: own.x,
+      originY: own.y,
+      ax,
+      ay,
+      fx,
+      fy,
+      speed,
+      hot: hot || passed,
+      cols,
+      rows,
+      pitch,
+      half: halfW,
+      aimX: ex,
+      aimY: ey,
+      aimR: kind === 'spindle' ? 700 : 0,
+      aimed: kind === 'spindle',
+      bin: -1,
+      kind,
+      preassigned: true,
+    }, snap)
+  }
+}
+
 function layoutSide(state: SimState, side: SideId, dt: number, snap: boolean): void {
-  if (!dressing(side)) return
+  const kind = lineKind(side)
+  if (kind === 'field' || kind === 'spindle') {
+    layoutFormedSide(state, side, dt, snap)
+    return
+  }
+  if (kind !== 'dress') return
   const book = bind(state)
   const plans: Plan[] = []
   for (const fleet of state.fleets) {
@@ -579,23 +863,41 @@ function layoutSide(state: SimState, side: SideId, dt: number, snap: boolean): v
   for (const plan of plans) commit(state, book, plan, snap)
 }
 
-/** Put a dressing side on its grid before the first order. */
+function layoutLines(state: SimState, dt: number, snap: boolean): void {
+  for (const side of [0, 1] as const) {
+    const kind = lineKind(side)
+    if (kind === 'spindle' || kind === 'dress') layoutSide(state, side, dt, snap)
+  }
+  for (const side of [0, 1] as const) {
+    if (lineKind(side) === 'field') layoutSide(state, side, dt, snap)
+  }
+}
+
+/** Put a line tactic on its grid before the first order. */
 export function dressDeploy(state: SimState): void {
-  if (!dressing(0) && !dressing(1)) return
+  if (!lineKind(0) && !lineKind(1)) return
   const book = bind(state)
   book.file.fill(-1)
   book.rank.fill(-1)
   book.aimed.fill(0)
-  layoutSide(state, 0, 0, true)
-  layoutSide(state, 1, 0, true)
+  book.faceX.fill(0)
+  book.faceY.fill(0)
+  book.cap[0] = -1
+  book.cap[1] = -1
+  if (lineKind(0) === 'field' && lineKind(1) === 'field') {
+    const blue = sideFrame(state, 0)
+    const red = sideFrame(state, 1)
+    book.cap[0] = (red?.width ?? 4000) + 1200
+    book.cap[1] = (blue?.width ?? 4000) + 1200
+  }
+  layoutLines(state, 0, true)
 }
 
-/** Move each dressing fleet's anchor and refill holes left by sunk ships. */
+/** Move each lined fleet's anchor and refill holes left by sunk ships. */
 export function applyDress(state: SimState, dt: number): void {
-  if (!dressing(0) && !dressing(1)) return
+  if (!lineKind(0) && !lineKind(1)) return
   bind(state)
-  layoutSide(state, 0, dt, false)
-  layoutSide(state, 1, dt, false)
+  layoutLines(state, dt, false)
 }
 
 /** Face the enemy and add lateral thrust toward the slot. Returns false when this ship is not dressed. */
@@ -605,17 +907,29 @@ export function stepDressShip(state: SimState, index: number, dt: number, turnSc
   const ships = state.ships
   const division = state.divisions[ships.division[index] ?? -1]
   const fleet = division ? state.fleets[division.fleet] : undefined
-  if (!fleet || !dressing(fleet.side)) return false
+  if (!fleet) return false
+  const kind = lineKind(fleet.side)
+  if (!kind) return false
   const stats = CLASS_STATS[ships.shipClass[index] ?? 0] ?? state.stats
   const fx = fleet.facingX
   const fy = fleet.facingY
   const rx = fy
   const ry = -fx
-  const desired = Math.atan2(fy, fx)
+  let desired = Math.atan2(fy, fx)
+  let wing = false
+  if (kind !== 'dress') {
+    const ffx = book.faceX[index] ?? 0
+    const ffy = book.faceY[index] ?? 0
+    if (ffx * ffx + ffy * ffy > 0.25) {
+      desired = Math.atan2(ffy, ffx)
+      wing = Math.abs(wrapAngle(desired - Math.atan2(fy, fx))) > 0.2
+    }
+  }
   const prevHeading = ships.heading[index] ?? desired
   const error = wrapAngle(desired - prevHeading)
   const hot = book.hot[fleet.index] === 1
-  const turnRate = stats.turnRate * turnScale * (hot && Math.abs(error) < 0.55 ? 0.05 : 1)
+  const locked = kind === 'dress' ? hot && Math.abs(error) < 0.55 : hot && !wing && Math.abs(error) < 0.4
+  const turnRate = stats.turnRate * turnScale * (locked ? 0.05 : 1)
   stepYawInto(spun, ships.yaw[index] ?? 0, error, turnRate, stats.yawAccel, dt)
   ships.yaw[index] = spun.yaw
   const heading = prevHeading + spun.delta
@@ -639,11 +953,17 @@ export function stepDressShip(state: SimState, index: number, dt: number, turnSc
   else if (alongErr < -16) speed -= Math.min(14, -alongErr * 0.25)
   const reverse = stats.maxSpeed * stats.reverse
   speed = Math.max(-reverse, Math.min(stats.maxSpeed, speed))
-  const prevSpeed = (ships.vx[index] ?? 0) * hx + (ships.vy[index] ?? 0) * hy
-  speed = prevSpeed + Math.max(-8, Math.min(8, speed - prevSpeed))
-  const slide = Math.max(-14, Math.min(14, latErr * 1.4))
-  const vx = hx * speed + rx * slide
-  const vy = hy * speed + ry * slide
+  if (kind !== 'dress' && alongErr > 8) speed = Math.min(speed, (book.speed[fleet.index] ?? 0) + 5)
+  const slideCap = kind === 'dress' ? 14 : 11
+  const slide = Math.max(-slideCap, Math.min(slideCap, latErr * 1.4))
+  const prevAlong = kind === 'dress'
+    ? (ships.vx[index] ?? 0) * hx + (ships.vy[index] ?? 0) * hy
+    : (ships.vx[index] ?? 0) * fx + (ships.vy[index] ?? 0) * fy
+  speed = prevAlong + Math.max(-8, Math.min(8, speed - prevAlong))
+  const driveX = kind === 'dress' ? hx : fx
+  const driveY = kind === 'dress' ? hy : fy
+  const vx = driveX * speed + rx * slide
+  const vy = driveY * speed + ry * slide
   ships.vx[index] = vx
   ships.vy[index] = vy
   ships.x[index] = x + vx * dt

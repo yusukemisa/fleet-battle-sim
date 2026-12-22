@@ -6,7 +6,7 @@ import type { CommanderId, Division, SideId, SimState } from './types.ts'
  * anvil's depth. `main` is the older movement, kept for comparison.
  * One fleet against one fleet, and only a side with at least 400 ships.
  */
-export const TACTIC_VARIANTS = ['main', 'table', 'r7a', 'r7b', 'r7c', 'dress'] as const
+export const TACTIC_VARIANTS = ['main', 'table', 'r7a', 'r7b', 'r7c', 'dress', 'field', 'spindle'] as const
 export type TacticVariant = (typeof TACTIC_VARIANTS)[number]
 
 /** What a fresh battle does before anyone picks a variant. */
@@ -22,6 +22,16 @@ export const VARIANT_CHOICES: readonly { id: TacticVariant; label: string; title
     id: 'dress',
     label: '整列',
     title: '艦隊の中心を軸に、横に広く浅い格子で進みます。沈んだ穴は後列が詰め、射程内の砲は敵の一か所に集まります。',
+  },
+  {
+    id: 'field',
+    label: '会戦',
+    title: '横幅を敵の正面に合わせ、余った艦は後列と翼に置きます。翼は側面を取り、中央突破には厚みで応え、後方を取られたら向きを変えます。',
+  },
+  {
+    id: 'spindle',
+    label: '紡錘',
+    title: '敵より狭い縦隊で中央を突破し、後方へ回ります。長い一列にはしません。',
   },
   { id: 'main', label: '以前の動き', title: '上書きする前の艦隊です。比べるときに使います。' },
   {
@@ -72,6 +82,10 @@ const ALIAS: Record<string, TacticVariant> = {
   soon: 'r7c',
   dress: 'dress',
   整列: 'dress',
+  field: 'field',
+  会戦: 'field',
+  spindle: 'spindle',
+  紡錘: 'spindle',
 }
 
 let variants: [TacticVariant, TacticVariant] = [DEFAULT_VARIANT, DEFAULT_VARIANT]
@@ -91,6 +105,11 @@ export function resetTacticVariants(): void {
 /** Older movement and the opening hammer keep the commander's own brain. */
 export function variantKeepsBrain(variant: TacticVariant): boolean {
   return variant === 'main' || variant === DEFAULT_VARIANT
+}
+
+/** Dress, field, and spindle place their own grid and drive the ships. */
+export function variantFormsLine(variant: TacticVariant): boolean {
+  return variant === 'dress' || variant === 'field' || variant === 'spindle'
 }
 
 export function parseTacticVariant(value: string): TacticVariant | null {
@@ -238,13 +257,13 @@ function outflanked(state: SimState, side: SideId, hammer: Division, axis: { lx:
 }
 
 export function applyOperation(state: SimState, dt: number): void {
-  const idle = (variant: TacticVariant) => variant === 'main' || variant === 'dress'
+  const idle = (variant: TacticVariant) => variant === 'main' || variantFormsLine(variant)
   if (idle(variants[0]) && idle(variants[1])) return
   if (state.maneuver !== 'shaped' || state.fleets.length > 2) return
   const book = bookOf(state)
   for (const side of [0, 1] as const) {
     const variant = variants[side]
-    if (variant === 'main' || variant === 'dress') continue
+    if (variant === 'main' || variantFormsLine(variant)) continue
     const fleet = state.fleets[side]
     const anvil = anvilOf(state, side)
     if (!fleet || !anvil || fleet.commanderId === 'manual' || fleet.ships < 400) continue
