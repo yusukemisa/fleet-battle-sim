@@ -17,7 +17,7 @@ import { DECISION_INTERVAL, decidePolicy, defaultBrain, preferredFormation } fro
 import { observe } from './brain/observe.ts'
 import { stepPlan, updatePlan } from './posture.ts'
 import { applyDensity, DENSITY } from './density.ts'
-import { applyDress, dressDeploy, dressing, stepDressShip } from './dress.ts'
+import { applyDress, dressDeploy, lineKind, stepDressShip } from './dress.ts'
 import { applyOperation } from './operation.ts'
 import { TACTICS, stepDivision, tacticById } from './tactics.ts'
 import {
@@ -1223,7 +1223,7 @@ function step(state: SimState, dt: number): void {
     const enemy: SideId = division.side === 0 ? 1 : 0
     const fleet = (state.fleets.length > 2 ? state.fleets[division.fleet] : state.fleets[division.side]) ?? state.fleets[division.side]
     if (!fleet) continue
-    if (dressing(fleet.side)) continue
+    if (lineKind(fleet.side)) continue
     division.yielding = fleet.maneuver === 'breakout' || fleet.maneuver === 'reform'
     division.sprint = fleet.maneuver === 'envelop' || fleet.maneuver === 'seize'
     const manual = fleet.commanderId === 'manual'
@@ -1371,8 +1371,8 @@ function moveShips(state: SimState, dt: number): void {
   const [gapOf, awayXOf, awayYOf] = holdVectors()
   const [avoidXs, avoidYs, brakes] = avoidanceVectors()
   const spun = { yaw: 0, delta: 0 }
-  const dressBlue = dressing(0)
-  const dressRed = dressing(1)
+  const dressBlue = lineKind(0) !== null
+  const dressRed = lineKind(1) !== null
   for (let i = 0; i < ships.count; i++) {
     if (ships.alive[i] === 0) continue
     const side = ships.side[i] === 1 ? 1 : 0
